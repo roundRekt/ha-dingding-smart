@@ -11,7 +11,14 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, Event
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import DOMAIN, DingDingCoordinator, EVENT_DOOR_UNLOCK
+from . import (
+    DOMAIN,
+    DingDingCoordinator,
+    EVENT_DOOR_CALL,
+    EVENT_DOOR_OFFLINE,
+    EVENT_DOOR_ONLINE,
+    EVENT_DOOR_UNLOCK,
+)
 from .entity import DingDingEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,7 +65,30 @@ async def async_setup_entry(
         event_data = event.data
         coordinator.update_unlock_event(event_data)
 
-    hass.bus.async_listen(EVENT_DOOR_UNLOCK, handle_unlock_event)
+    def handle_online_event(event: Event):
+        """处理设备上线/门铃唤醒事件"""
+        uid = event.data.get("uid")
+        if uid:
+            coordinator.update_device_online_type(uid, 21)
+
+    def handle_offline_event(event: Event):
+        """处理设备离线/休眠事件"""
+        uid = event.data.get("uid")
+        if uid:
+            coordinator.update_device_online_type(uid, 20)
+
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_DOOR_UNLOCK, handle_unlock_event)
+    )
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_DOOR_ONLINE, handle_online_event)
+    )
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_DOOR_CALL, handle_online_event)
+    )
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_DOOR_OFFLINE, handle_offline_event)
+    )
 
 
 class LastUnlockSensor(DingDingEntity, SensorEntity):
@@ -108,7 +138,7 @@ class DeviceStatusSensor(DingDingEntity, SensorEntity):
         """获取传感器值"""
         device = self._get_device()
         if device:
-            return "在线"
+            return "在线" if device.get("online_type") == 21 else "离线/休眠"
         return "离线"
 
     @property
@@ -139,7 +169,9 @@ class DeviceOnlineSensor(DingDingEntity, SensorEntity):
     def native_value(self):
         """获取传感器值"""
         device = self._get_device()
-        return bool(device)
+        if device:
+            return device.get("online_type") == 21
+        return False
 
     @property
     def extra_state_attributes(self):
@@ -303,7 +335,8 @@ class DeviceOnlineTypeSensor(DingDingEntity, SensorEntity):
                 1: "WiFi",
                 2: "有线",
                 3: "4G",
-                20: "WiFi",
+                20: "离线/休眠",
+                21: "在线",
             }
             return type_map.get(online_type, f"类型{online_type}")
         return "未知"

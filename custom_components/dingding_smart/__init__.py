@@ -13,6 +13,7 @@ import threading
 import time
 import random
 import platform
+from urllib.parse import quote
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Dict
 
@@ -54,19 +55,41 @@ REGION_US = "us"
 SERVERS = {
     REGION_CN: {
         "api_host": "https://chniot.lancens.com:6448/",
+        "iot_host": "chniot.lancens.com",
+        "iot_port": 11201,
         "push_host": "chnpush.lancens.com",
         "push_port": 11001,  # 推送端口
     },
     REGION_EU: {
         "api_host": "https://euriot.lancens.com:6448/",
+        "iot_host": "euriot.lancens.com",
+        "iot_port": 11201,
         "push_host": "eurpush.lancens.com",
         "push_port": 11001,
     },
     REGION_US: {
         "api_host": "https://usaiot.lancens.com:6448/",
+        "iot_host": "usaiot.lancens.com",
+        "iot_port": 11201,
         "push_host": "usapush.lancens.com",
         "push_port": 11001,
     },
+}
+
+# IVIEWSAVAPIs 通道 A 协议常量
+IOT_CMD_LOGIN = 10001
+IOT_CMD_UNLOCK = 100
+IOT_CMD_UNLOCK_RESP = 101
+IOT_CMD_EXT = 1000
+IOT_SUBCMD_USERNAME = 244
+
+SHARE_PERMISSION_ALARM_PUSH = "Alarm_push"
+
+IOT_LOGIN_ERRORS = {
+    -1: "设备离线或不存在 (device offline)",
+    -2: "注册信息无效 (invalid registration info)",
+    -3: "重复登录 (duplicate login)",
+    -4: "设备令牌无效或不在分享时段 (invalid live token)",
 }
 
 # 推送事件类型
@@ -227,6 +250,16 @@ class DingDingAPI:
     def api_host(self) -> str:
         """获取API主机地址"""
         return SERVERS[self.region]["api_host"]
+
+    @property
+    def iot_host(self) -> str:
+        """获取IoT通道A主机地址"""
+        return SERVERS[self.region]["iot_host"]
+
+    @property
+    def iot_port(self) -> int:
+        """获取IoT通道A端口"""
+        return SERVERS[self.region]["iot_port"]
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """获取或创建HTTP会话"""
@@ -406,6 +439,354 @@ class DingDingAPI:
         if self._session and not self._session.closed:
             await self._session.close()
             self._session = None
+
+    async def get_device_token(self, uid: str) -> Optional[str]:
+        """获取通道A设备连接令牌 (v1/api/user/device/all/{uid}/token)"""
+        if not self.token:
+            if not await self.login():
+                _LOGGER.error("登录失败，无法获取设备连接令牌")
+                return None
+
+        session = await self._get_session()
+        url = f"{self.api_host}v1/api/user/device/all/{uid}/token"
+        headers = {
+            "baseUrl": "formal",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Connection": "close",
+            "bundleid": "com.lancens.wxdoorbell",
+            "Token": self.token,
+        }
+
+        for attempt in range(2):
+            try:
+                async with session.get(url, headers=headers) as resp:
+                    response_text = await resp.text()
+                    if 200 <= resp.status < 300:
+                        result = json.loads(response_text)
+                        if isinstance(result, dict) and result.get("token"):
+                            return result["token"]
+                        if isinstance(result, dict) and result.get("message") == "no token" and attempt == 0:
+                            _LOGGER.warning("获取设备令牌时Token失效，尝试重新登录")
+                            if await self.login():
+                                headers["Token"] = self.token
+                                continue
+                        _LOGGER.error("获取设备连接令牌失败: %s", result)
+                        return None
+                    if resp.status in (400, 401) and attempt == 0:
+                        _LOGGER.warning("获取设备令牌返回 HTTP %s，尝试重新登录", resp.status)
+                        if await self.login():
+                            headers["Token"] = self.token
+                            continue
+                    _LOGGER.error("获取设备连接令牌失败 HTTP %s: %s", resp.status, response_text)
+                    return None
+            except Exception as err:
+                _LOGGER.error("获取设备连接令牌异常: %s", err)
+                return None
+        return None
+
+    @staticmethod
+    def _create_iot_ssl_context() -> ssl.SSLContext:
+        """创建通道A TLS上下文"""
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        try:
+            context.min_version = ssl.TLSVersion.TLSv1
+            context.max_version = ssl.TLSVersion.TLSv1_3
+        except AttributeError:
+            pass
+        context.options |= ssl.OP_NO_SSLv3
+        try:
+            context.set_ciphers("DEFAULT@SECLEVEL=1")
+        except ssl.SSLError:
+            pass
+        return context
+
+    @staticmethod
+    def _recv_exact(sock: ssl.SSLSocket, length: int) -> Optional[bytes]:
+        """从TLS套接字精确读取指定字节数"""
+        buf = b""
+        while len(buf) < length:
+            chunk = sock.recv(length - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    def _iot_unlock_sync(
+        self, uid: str, device_token: str, timeout: float = 10.0
+    ) -> tuple[bool, int, str]:
+        """通过通道A (IVIEWSAVAPIs TLS:11201) 同步执行远程开锁"""
+        ssl_sock: Optional[ssl.SSLSocket] = None
+        raw_sock: Optional[socket.socket] = None
+        try:
+            ctx = self._create_iot_ssl_context()
+            raw_sock = socket.create_connection((self.iot_host, self.iot_port), timeout=timeout)
+            ssl_sock = ctx.wrap_socket(raw_sock, server_hostname=self.iot_host)
+            ssl_sock.settimeout(timeout)
+
+            # 1. 发送通道A登录帧 (cmd=10001)
+            login_payload = json.dumps(
+                {"UID": uid, "token": device_token}, separators=(",", ":")
+            ).encode("utf-8")
+            login_pkt = struct.pack("<HHI", IOT_CMD_LOGIN, 0, len(login_payload)) + login_payload
+            ssl_sock.sendall(login_pkt)
+
+            login_resp = self._recv_exact(ssl_sock, 8)
+            if not login_resp:
+                return False, -100, "登录响应连接关闭"
+            _, _, login_code = struct.unpack("<HHi", login_resp)
+            if login_code != 0:
+                reason = IOT_LOGIN_ERRORS.get(login_code, f"登录失败 (code={login_code})")
+                return False, login_code, reason
+
+            _LOGGER.info("通道A登录设备 %s 成功，发送开锁指令", uid)
+
+            # 2. 发送操作用户名扩展帧 (cmd=1000, subcmd=244)
+            if self.username:
+                user_bytes = self.username.encode("utf-8")
+                inner = struct.pack("<II", IOT_SUBCMD_USERNAME, len(user_bytes)) + user_bytes
+                ext_pkt = struct.pack("<HHI", IOT_CMD_EXT, 0, len(inner)) + inner
+                ssl_sock.sendall(ext_pkt)
+
+            # 3. 发送实际开锁指令 (cmd=100, len=0)
+            unlock_pkt = struct.pack("<HHI", IOT_CMD_UNLOCK, 0, 0)
+            ssl_sock.sendall(unlock_pkt)
+
+            # 4. 等待门锁回包 (cmd=101)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                remaining = max(0.5, deadline - time.monotonic())
+                ssl_sock.settimeout(remaining)
+                header = self._recv_exact(ssl_sock, 8)
+                if not header:
+                    return False, -101, "等待开锁结果时连接关闭"
+                resp_cmd, _, resp_len = struct.unpack("<HHi", header)
+                payload = b""
+                if resp_len > 0:
+                    if resp_len > 2 * 1024 * 1024:
+                        return False, -102, f"异常响应长度: {resp_len}"
+                    payload = self._recv_exact(ssl_sock, resp_len)
+                    if payload is None:
+                        return False, -101, "读取开锁响应载荷时连接关闭"
+
+                if resp_cmd == IOT_CMD_UNLOCK_RESP:
+                    result_code = struct.unpack("b", payload[:1])[0] if payload else 0
+                    if result_code == 1:
+                        return True, 1, "开锁成功"
+                    if result_code == -2:
+                        return True, -2, "门锁已处于开锁状态"
+                    if result_code == -1:
+                        return False, -1, "门锁拒绝或开锁失败 (code=-1)"
+                    return False, result_code, f"门锁返回未知开锁结果 (code={result_code})"
+
+            return False, -103, "等待门锁开锁回包超时"
+        except socket.timeout:
+            return False, -103, "通道A通信超时"
+        except Exception as err:
+            return False, -104, f"通道A通信异常: {err}"
+        finally:
+            if ssl_sock:
+                try:
+                    ssl_sock.close()
+                except Exception:
+                    pass
+            elif raw_sock:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+
+    async def unlock_device_via_iot(
+        self, uid: str, max_retries: int = 4, retry_delay: float = 1.0
+    ) -> tuple[bool, str]:
+        """通过通道A远程开锁（门铃刚唤醒时若设备尚未注册完成自动重试）"""
+        device_token = await self.get_device_token(uid)
+        if not device_token:
+            return False, "无法获取设备连接令牌"
+
+        last_msg = "未知错误"
+        for attempt in range(1, max_retries + 1):
+            ok, code, msg = await asyncio.to_thread(
+                self._iot_unlock_sync, uid, device_token
+            )
+            if ok:
+                _LOGGER.info("设备 %s 通道A远程开锁成功 (第%d次尝试): %s", uid, attempt, msg)
+                return True, msg
+            last_msg = msg
+            # 门铃刚唤醒时，设备可能尚未完成 IoT 上线注册 (login_code == -1)，短暂等待后重试
+            if code == -1 and attempt < max_retries:
+                _LOGGER.warning(
+                    "设备 %s 通道A尚未上线 (%s)，%.1f秒后进行第%d/%d次重试",
+                    uid,
+                    msg,
+                    retry_delay,
+                    attempt + 1,
+                    max_retries,
+                )
+                await asyncio.sleep(retry_delay)
+                continue
+            _LOGGER.error("设备 %s 通道A远程开锁失败 (code=%d): %s", uid, code, msg)
+            break
+        return False, last_msg
+
+    async def get_device_share_members(self, uid: str) -> list:
+        """获取指定设备的共享家人列表 (v1/api/device/share/device)"""
+        if not self.token:
+            if not await self.login():
+                _LOGGER.error("登录失败，无法获取设备共享家人列表")
+                return []
+
+        session = await self._get_session()
+        url = f"{self.api_host}v1/api/device/share/device?uid={quote(uid, safe='')}"
+        headers = {
+            "baseUrl": "formal",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Connection": "close",
+            "bundleid": "com.lancens.wxdoorbell",
+            "Token": self.token,
+        }
+
+        for attempt in range(2):
+            try:
+                async with session.get(url, headers=headers) as resp:
+                    response_text = await resp.text()
+                    if 200 <= resp.status < 300:
+                        result = json.loads(response_text)
+                        if isinstance(result, list):
+                            return result
+                        if isinstance(result, dict) and result.get("message") == "no token" and attempt == 0:
+                            if await self.login():
+                                headers["Token"] = self.token
+                                continue
+                        _LOGGER.warning("获取设备 %s 共享家人列表返回异常格式: %s", uid, result)
+                        return []
+                    if resp.status in (400, 401) and attempt == 0:
+                        if await self.login():
+                            headers["Token"] = self.token
+                            continue
+                    _LOGGER.error("获取设备 %s 共享家人列表失败 HTTP %s: %s", uid, resp.status, response_text)
+                    return []
+            except Exception as err:
+                _LOGGER.error("获取设备 %s 共享家人列表异常: %s", uid, err)
+                return []
+        return []
+
+    async def update_device_share_group(self, group_payload: dict) -> bool:
+        """更新共享分组权限 (PUT v1/api/device/share/group/{group_name})"""
+        if not self.token:
+            if not await self.login():
+                _LOGGER.error("登录失败，无法更新共享分组权限")
+                return False
+
+        group_name = group_payload.get("group_name", "")
+        if not group_name:
+            return False
+
+        session = await self._get_session()
+        url = f"{self.api_host}v1/api/device/share/group/{quote(group_name, safe='')}"
+        headers = {
+            "baseUrl": "formal",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Connection": "close",
+            "bundleid": "com.lancens.wxdoorbell",
+            "Token": self.token,
+        }
+
+        for attempt in range(2):
+            try:
+                async with session.put(url, headers=headers, json=group_payload) as resp:
+                    response_text = await resp.text()
+                    if 200 <= resp.status < 300:
+                        result = json.loads(response_text)
+                        if isinstance(result, dict) and (
+                            result.get("message") == "success" or result.get("code") == 200
+                        ):
+                            return True
+                        if isinstance(result, dict) and result.get("message") == "no token" and attempt == 0:
+                            if await self.login():
+                                headers["Token"] = self.token
+                                continue
+                        _LOGGER.error("更新共享分组 %s 权限失败: %s", group_name, result)
+                        return False
+                    if resp.status in (400, 401) and attempt == 0:
+                        if await self.login():
+                            headers["Token"] = self.token
+                            continue
+                    _LOGGER.error("更新共享分组 %s 权限失败 HTTP %s: %s", group_name, resp.status, response_text)
+                    return False
+            except Exception as err:
+                _LOGGER.error("更新共享分组 %s 权限异常: %s", group_name, err)
+                return False
+        return False
+
+    async def disable_device_share_alarm_push(self, uid: str) -> list[dict]:
+        """禁用该设备所有共享家人的报警/门铃通知权限 (Alarm_push)，返回原始分组快照用于恢复"""
+        members = await self.get_device_share_members(uid)
+        if not members:
+            return []
+
+        groups: Dict[str, dict] = {}
+        for m in members:
+            gname = m.get("group_name")
+            suid = m.get("suid")
+            if not gname or suid is None:
+                continue
+            if gname not in groups:
+                per_raw = m.get("per", "")
+                perms = [p.strip() for p in per_raw.split(",") if p.strip()] if isinstance(per_raw, str) else list(per_raw or [])
+                groups[gname] = {
+                    "group_name": gname,
+                    "duid": uid,
+                    "suids": [],
+                    "starttime": int(m.get("starttime", 0) or 0),
+                    "endtime": int(m.get("endtime", 1440) or 1440),
+                    "per": perms,
+                    "startus": int(m.get("status", 1) if m.get("status") is not None else 1),
+                }
+            suid_int = int(suid)
+            if suid_int not in groups[gname]["suids"]:
+                groups[gname]["suids"].append(suid_int)
+
+        muted_snapshots: list[dict] = []
+        for gname, orig_payload in groups.items():
+            if SHARE_PERMISSION_ALARM_PUSH not in orig_payload["per"]:
+                continue
+            muted_payload = {
+                **orig_payload,
+                "per": [p for p in orig_payload["per"] if p != SHARE_PERMISSION_ALARM_PUSH],
+            }
+            if await self.update_device_share_group(muted_payload):
+                _LOGGER.info(
+                    "已临时禁用设备 %s 共享分组 [%s] (%d位家人) 的报警/门铃通知权限",
+                    uid,
+                    gname,
+                    len(orig_payload["suids"]),
+                )
+                muted_snapshots.append(orig_payload)
+            else:
+                _LOGGER.error("临时禁用设备 %s 共享分组 [%s] 报警通知权限失败", uid, gname)
+
+        return muted_snapshots
+
+    async def restore_device_share_alarm_push(self, snapshots: list[dict]) -> bool:
+        """恢复之前被临时禁用的共享家人报警/门铃通知权限"""
+        if not snapshots:
+            return True
+
+        all_ok = True
+        for orig_payload in snapshots:
+            gname = orig_payload.get("group_name", "")
+            uid = orig_payload.get("duid", "")
+            if await self.update_device_share_group(orig_payload):
+                _LOGGER.info("已恢复设备 %s 共享分组 [%s] 的报警/门铃通知权限", uid, gname)
+            else:
+                _LOGGER.error("恢复设备 %s 共享分组 [%s] 报警/门铃通知权限失败", uid, gname)
+                all_ok = False
+        return all_ok
 
     async def bind_push_token(self, push_token: str) -> bool:
         """绑定推送Token到服务器"""
@@ -815,28 +1196,6 @@ class PushListener:
         except UnicodeDecodeError:
             _LOGGER.error("数据解码失败")
 
-    async def _bind_push_token(self):
-        """绑定推送token到服务器"""
-        if not self.push_token:
-            _LOGGER.error("推送token为空，无法绑定")
-            return
-
-        if not self.api.token:
-            _LOGGER.error("API token为空，无法绑定推送token")
-            return
-
-        if self._bind_completed:
-            _LOGGER.debug("推送token已绑定，跳过重复绑定")
-            return
-
-        _LOGGER.info("开始绑定推送token到服务器")
-        success = await self.api.bind_push_token(self.push_token)
-        if success:
-            _LOGGER.info("推送token绑定成功")
-            self._bind_completed = True
-        else:
-            _LOGGER.error("推送token绑定失败")
-
     def _handle_push_info(self, push_info: dict):
         """处理推送信息（在Home Assistant事件循环中）"""
         event_type = push_info.get("type")
@@ -1197,3 +1556,17 @@ class DingDingCoordinator(DataUpdateCoordinator):
         self.hass.loop.call_soon_threadsafe(
             lambda: self.async_update_listeners()
         )
+
+    def update_device_online_type(self, uid: str, online_type: int):
+        """根据实时推送更新设备在线/休眠状态 (21=在线, 20=离线/休眠)"""
+        updated = False
+        for device in self.devices:
+            if device.get("uid") == uid:
+                if device.get("online_type") != online_type:
+                    device["online_type"] = online_type
+                    updated = True
+                break
+        if updated:
+            self.hass.loop.call_soon_threadsafe(
+                lambda: self.async_update_listeners()
+            )
