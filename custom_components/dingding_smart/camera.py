@@ -1,10 +1,13 @@
 """叮叮智能 - 可视门铃抓拍摄像头实体（适配 HomeKit 可视门铃规范）"""
 import asyncio
+import io
 import logging
 import os
 import tempfile
 from datetime import datetime
 from typing import Any, Dict, Optional
+
+from PIL import Image
 
 from homeassistant.components.camera import Camera
 from homeassistant.config_entries import ConfigEntry
@@ -165,6 +168,12 @@ class DingDingCamera(DingDingEntity, Camera):
         if not data:
             return False
 
+        orientation = self._get_orientation()
+        if orientation:
+            data = await self.hass.async_add_executor_job(
+                self._rotate_image_bytes, data, orientation
+            )
+
         self._last_image = data
         self._last_snapshot_url = url
         self._last_snapshot_time = snapshot_time or datetime.now().isoformat()
@@ -174,12 +183,46 @@ class DingDingCamera(DingDingEntity, Camera):
         await self.hass.async_add_executor_job(self._write_snapshot_file, data)
         self.async_write_ha_state()
         _LOGGER.debug(
-            "门铃 %s 抓拍图已更新 (%d bytes, source=%s)",
+            "门铃 %s 抓拍图已更新 (%d bytes, orientation=%d, source=%s)",
             self._name,
             len(data),
+            orientation,
             source,
         )
         return True
+
+    def _get_orientation(self) -> int:
+        """获取设备上报的画面旋转角度（顺时针，如 90/180/270）"""
+        device = self._get_device()
+        if not device:
+            return 0
+        try:
+            return int(device.get("orientation") or 0) % 360
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _rotate_image_bytes(data: bytes, clockwise_degrees: int) -> bytes:
+        """按设备 orientation 顺时针旋转 JPEG（与官方 App Matrix.setRotate 一致）"""
+        deg = clockwise_degrees % 360
+        if deg == 0:
+            return data
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                if deg == 90:
+                    rotated = img.transpose(Image.Transpose.ROTATE_270)
+                elif deg == 180:
+                    rotated = img.transpose(Image.Transpose.ROTATE_180)
+                elif deg == 270:
+                    rotated = img.transpose(Image.Transpose.ROTATE_90)
+                else:
+                    rotated = img.rotate(-deg, expand=True)
+                out = io.BytesIO()
+                rotated.convert("RGB").save(out, format="JPEG", quality=90)
+                return out.getvalue()
+        except Exception as err:
+            _LOGGER.warning("旋转门铃抓拍图失败 (orientation=%d): %s", deg, err)
+            return data
 
     def _write_snapshot_file(self, data: bytes) -> None:
         """原子写入本地抓拍缓存文件"""
@@ -212,6 +255,7 @@ class DingDingCamera(DingDingEntity, Camera):
         """返回抓拍相关属性"""
         return {
             "uid": self._uid,
+            "orientation": self._get_orientation(),
             "snapshot_time": self._last_snapshot_time,
             "snapshot_source": self._last_snapshot_source,
             "has_snapshot": self._last_image is not None,
