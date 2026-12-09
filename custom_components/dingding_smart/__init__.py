@@ -4,6 +4,7 @@
 基于逆向的Python推送实现
 """
 import asyncio
+import base64
 import json
 import logging
 import socket
@@ -34,7 +35,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "dingding_smart"
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.LOCK]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.LOCK, Platform.CAMERA]
 
 # 配置常量
 CONF_SERVER_REGION = "server_region"
@@ -84,6 +85,26 @@ IOT_CMD_EXT = 1000
 IOT_SUBCMD_USERNAME = 244
 
 SHARE_PERMISSION_ALARM_PUSH = "Alarm_push"
+
+
+def decode_image_url(raw: Optional[str]) -> str:
+    """解码叮叮智能返回的抓拍图地址（支持原始 URL 或 Base64 编码的 OSS URL）"""
+    if not raw or not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val.startswith(("http://", "https://")):
+        return val
+    try:
+        # 兼容部分推送或接口缺失 Base64 padding
+        padded = val + "=" * (-len(val) % 4)
+        decoded = base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
+        if decoded.startswith(("http://", "https://")):
+            return decoded
+    except Exception:
+        pass
+    return ""
 
 IOT_LOGIN_ERRORS = {
     -1: "设备离线或不存在 (device offline)",
@@ -788,6 +809,77 @@ class DingDingAPI:
                 all_ok = False
         return all_ok
 
+    async def get_latest_event_snapshot(self, uid: str) -> Optional[dict]:
+        """获取指定设备最新一条带抓拍图的事件记录 (v1/api/user/event_record/{uid}/devicees)"""
+        if not self.token:
+            if not await self.login():
+                return None
+
+        session = await self._get_session()
+        url = (
+            f"{self.api_host}v1/api/user/event_record/{quote(uid, safe='')}"
+            "/devicees?page=1&page_number=5"
+        )
+        headers = {
+            "baseUrl": "formal",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Connection": "close",
+            "bundleid": "com.lancens.wxdoorbell",
+            "Token": self.token,
+        }
+
+        for attempt in range(2):
+            try:
+                async with session.get(url, headers=headers) as resp:
+                    response_text = await resp.text()
+                    if 200 <= resp.status < 300:
+                        result = json.loads(response_text)
+                        if isinstance(result, list):
+                            for item in result:
+                                if not isinstance(item, dict):
+                                    continue
+                                img_url = decode_image_url(item.get("img"))
+                                if img_url:
+                                    return {
+                                        "img_url": img_url,
+                                        "time": item.get("time"),
+                                        "type": item.get("type"),
+                                        "event_guid": item.get("event_guid"),
+                                    }
+                            return None
+                        if isinstance(result, dict) and result.get("message") == "no token" and attempt == 0:
+                            if await self.login():
+                                headers["Token"] = self.token
+                                continue
+                        return None
+                    if resp.status in (400, 401) and attempt == 0:
+                        if await self.login():
+                            headers["Token"] = self.token
+                            continue
+                    return None
+            except Exception as err:
+                _LOGGER.debug("获取设备 %s 最新事件抓拍异常: %s", uid, err)
+                return None
+        return None
+
+    async def fetch_image_bytes(self, url: str) -> Optional[bytes]:
+        """下载抓拍图二进制内容"""
+        if not url:
+            return None
+        session = await self._get_session()
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if 200 <= resp.status < 300:
+                    data = await resp.read()
+                    if data:
+                        return data
+                _LOGGER.debug("下载抓拍图失败 HTTP %s: %s", resp.status, url[:80])
+                return None
+        except Exception as err:
+            _LOGGER.debug("下载抓拍图异常: %s", err)
+            return None
+
     async def bind_push_token(self, push_token: str) -> bool:
         """绑定推送Token到服务器"""
         if not self.token:
@@ -1203,6 +1295,7 @@ class PushListener:
         message = push_info.get("message", "")
         alert = push_info.get("alert", "")
         name = push_info.get("name", "")
+        other = push_info.get("other", "")
 
         # 检查aps字段中的消息内容
         if "aps" in push_info:
@@ -1213,6 +1306,10 @@ class PushListener:
                 alert = aps.get("alert", "")
             if name == "" and "name" in aps:
                 name = aps.get("name", "")
+            if other == "" and "other" in aps:
+                other = aps.get("other", "")
+
+        img_url = decode_image_url(other)
 
         # 过滤设备UID
         if self.device_uid and uid != self.device_uid:
@@ -1282,6 +1379,7 @@ class PushListener:
                     "message": message,
                     "alert": alert,
                     "name": name,
+                    "img_url": img_url,
                 },
             )
         elif event_type == PUSH_TYPE_OFFLINE:
@@ -1319,6 +1417,7 @@ class PushListener:
                     "message": message,
                     "alert": alert,
                     "name": name,
+                    "img_url": img_url,
                 },
             )
 
