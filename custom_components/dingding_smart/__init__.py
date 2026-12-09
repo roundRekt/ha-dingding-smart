@@ -35,7 +35,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "dingding_smart"
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.LOCK, Platform.CAMERA]
+PLATFORMS = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.LOCK,
+    Platform.CAMERA,
+    Platform.EVENT,
+]
 
 # 配置常量
 CONF_SERVER_REGION = "server_region"
