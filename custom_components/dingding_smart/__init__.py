@@ -84,6 +84,7 @@ IOT_CMD_EXT = 1000
 IOT_SUBCMD_USERNAME = 244
 
 SHARE_PERMISSION_ALARM_PUSH = "Alarm_push"
+SHARE_PERMISSION_REPLAY = "Replay_theater"
 
 IOT_LOGIN_ERRORS = {
     -1: "设备离线或不存在 (device offline)",
@@ -755,18 +756,33 @@ class DingDingAPI:
         for gname, orig_payload in groups.items():
             if SHARE_PERMISSION_ALARM_PUSH not in orig_payload["per"]:
                 continue
+            # 禁用时关闭报警信息（Alarm_push），并保持事件记录（Replay_theater）关闭
             muted_payload = {
                 **orig_payload,
-                "per": [p for p in orig_payload["per"] if p != SHARE_PERMISSION_ALARM_PUSH],
+                "per": [
+                    p
+                    for p in orig_payload["per"]
+                    if p not in (SHARE_PERMISSION_ALARM_PUSH, SHARE_PERMISSION_REPLAY)
+                ],
+            }
+            # 恢复时重新打开报警信息（Alarm_push），但事件记录（Replay_theater）保持关闭
+            restore_perms = [
+                p for p in orig_payload["per"] if p != SHARE_PERMISSION_REPLAY
+            ]
+            if SHARE_PERMISSION_ALARM_PUSH not in restore_perms:
+                restore_perms.append(SHARE_PERMISSION_ALARM_PUSH)
+            restore_payload = {
+                **orig_payload,
+                "per": restore_perms,
             }
             if await self.update_device_share_group(muted_payload):
                 _LOGGER.info(
-                    "已临时禁用设备 %s 共享分组 [%s] (%d位家人) 的报警/门铃通知权限",
+                    "已临时禁用设备 %s 共享分组 [%s] (%d位家人) 的报警信息权限",
                     uid,
                     gname,
                     len(orig_payload["suids"]),
                 )
-                muted_snapshots.append(orig_payload)
+                muted_snapshots.append(restore_payload)
             else:
                 _LOGGER.error("临时禁用设备 %s 共享分组 [%s] 报警通知权限失败", uid, gname)
 
