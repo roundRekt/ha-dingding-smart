@@ -109,7 +109,8 @@ class DingDingCamera(DingDingEntity, Camera):
     async def _async_refresh_on_event(
         self, direct_url: str = "", source: str = "event"
     ) -> None:
-        """事件触发时优先拉取推送直链，并延迟补拉一次云端最新事件抓拍"""
+        """事件触发时优先拉取推送直链，并延迟补拉云端最新抓拍（应对门锁异步上传 OSS 延迟）"""
+        prev_url = self._last_snapshot_url
         if direct_url:
             ok = await self._async_download_and_cache(
                 direct_url,
@@ -119,9 +120,12 @@ class DingDingCamera(DingDingEntity, Camera):
             if ok:
                 return
 
-        # 门锁上传抓拍到 OSS 可能有 1~2 秒延迟，稍等后拉取最新事件记录
-        await asyncio.sleep(2.0)
-        await self._async_refresh_snapshot(source=source)
+        # 门锁上传抓拍到 OSS 可能有 2~5 秒延迟，最多尝试两次刷新
+        for delay in (2.5, 4.0):
+            await asyncio.sleep(delay)
+            await self._async_refresh_snapshot(source=source)
+            if self._last_snapshot_url and self._last_snapshot_url != prev_url:
+                return
 
     async def _async_refresh_snapshot(self, source: str = "poll") -> Optional[bytes]:
         """从云端最新事件记录或设备信息拉取并缓存最新抓拍图"""

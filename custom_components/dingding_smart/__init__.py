@@ -816,16 +816,12 @@ class DingDingAPI:
         return all_ok
 
     async def get_latest_event_snapshot(self, uid: str) -> Optional[dict]:
-        """获取指定设备最新一条带抓拍图的事件记录 (v1/api/user/event_record/{uid}/devicees)"""
+        """获取指定设备最新抓拍图（优先新接口 v1/api/user/device/event/new，其次设备实时 img，最后旧事件接口）"""
         if not self.token:
             if not await self.login():
                 return None
 
         session = await self._get_session()
-        url = (
-            f"{self.api_host}v1/api/user/event_record/{quote(uid, safe='')}"
-            "/devicees?page=1&page_number=5"
-        )
         headers = {
             "baseUrl": "formal",
             "Accept": "application/json",
@@ -835,38 +831,92 @@ class DingDingAPI:
             "Token": self.token,
         }
 
-        for attempt in range(2):
-            try:
-                async with session.get(url, headers=headers) as resp:
-                    response_text = await resp.text()
-                    if 200 <= resp.status < 300:
-                        result = json.loads(response_text)
-                        if isinstance(result, list):
-                            for item in result:
-                                if not isinstance(item, dict):
-                                    continue
-                                img_url = decode_image_url(item.get("img"))
-                                if img_url:
-                                    return {
-                                        "img_url": img_url,
-                                        "time": item.get("time"),
-                                        "type": item.get("type"),
-                                        "event_guid": item.get("event_guid"),
-                                    }
-                            return None
-                        if isinstance(result, dict) and result.get("message") == "no token" and attempt == 0:
+        # 1. 优先调用新版事件接口 POST v1/api/user/device/event/new（实时返回最新抓拍）
+        new_event_url = f"{self.api_host}v1/api/user/device/event/new"
+        for event_type in ("1", "6", "0"):
+            for attempt in range(2):
+                try:
+                    async with session.post(
+                        new_event_url,
+                        headers=headers,
+                        json={"uuid": uid, "type": event_type},
+                    ) as resp:
+                        response_text = await resp.text()
+                        if 200 <= resp.status < 300:
+                            result = json.loads(response_text)
+                            if isinstance(result, dict):
+                                if result.get("message") == "no token" and attempt == 0:
+                                    if await self.login():
+                                        headers["Token"] = self.token
+                                        continue
+                                event_list = (result.get("resultData") or {}).get("eventList") or []
+                                for item in event_list:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    img_url = decode_image_url(item.get("img"))
+                                    if img_url:
+                                        ts = item.get("time_stamp")
+                                        ts_str = (
+                                            time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+                                            if isinstance(ts, (int, float)) and ts > 0
+                                            else item.get("time")
+                                        )
+                                        return {
+                                            "img_url": img_url,
+                                            "time": ts_str,
+                                            "type": event_type,
+                                            "event_guid": item.get("event_guid"),
+                                        }
+                            break
+                        if resp.status in (400, 401) and attempt == 0:
                             if await self.login():
                                 headers["Token"] = self.token
                                 continue
-                        return None
-                    if resp.status in (400, 401) and attempt == 0:
-                        if await self.login():
-                            headers["Token"] = self.token
-                            continue
-                    return None
-            except Exception as err:
-                _LOGGER.debug("获取设备 %s 最新事件抓拍异常: %s", uid, err)
-                return None
+                        break
+                except Exception as err:
+                    _LOGGER.debug("调用 event/new 获取设备 %s 抓拍异常: %s", uid, err)
+                    break
+
+        # 2. 其次拉取最新设备列表中的实时 img 字段（设备每次事件上报都会刷新）
+        try:
+            devices = await self.get_device_list()
+            for dev in devices:
+                if isinstance(dev, dict) and dev.get("uid") == uid:
+                    img_url = decode_image_url(dev.get("img"))
+                    if img_url:
+                        return {
+                            "img_url": img_url,
+                            "time": dev.get("dev_update_time"),
+                            "type": "device_img",
+                            "event_guid": None,
+                        }
+        except Exception as err:
+            _LOGGER.debug("拉取设备列表获取 %s 最新 img 异常: %s", uid, err)
+
+        # 3. 兜底：旧版事件接口 GET v1/api/user/event_record/{uid}/devicees
+        legacy_url = (
+            f"{self.api_host}v1/api/user/event_record/{quote(uid, safe='')}"
+            "/devicees?page=1&page_number=5"
+        )
+        try:
+            async with session.get(legacy_url, headers=headers) as resp:
+                if 200 <= resp.status < 300:
+                    result = json.loads(await resp.text())
+                    if isinstance(result, list):
+                        for item in result:
+                            if not isinstance(item, dict):
+                                continue
+                            img_url = decode_image_url(item.get("img"))
+                            if img_url:
+                                return {
+                                    "img_url": img_url,
+                                    "time": item.get("time"),
+                                    "type": item.get("type"),
+                                    "event_guid": item.get("event_guid"),
+                                }
+        except Exception as err:
+            _LOGGER.debug("兜底获取设备 %s 旧事件抓拍异常: %s", uid, err)
+
         return None
 
     async def fetch_image_bytes(self, url: str) -> Optional[bytes]:
