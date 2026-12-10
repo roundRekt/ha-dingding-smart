@@ -173,10 +173,9 @@ class DingDingCamera(DingDingEntity, Camera):
             return False
 
         orientation = self._get_orientation()
-        if orientation:
-            data = await self.hass.async_add_executor_job(
-                self._rotate_image_bytes, data, orientation
-            )
+        data = await self.hass.async_add_executor_job(
+            self._process_image_bytes, data, orientation
+        )
 
         self._last_image = data
         self._last_snapshot_url = url
@@ -206,26 +205,40 @@ class DingDingCamera(DingDingEntity, Camera):
             return 0
 
     @staticmethod
-    def _rotate_image_bytes(data: bytes, clockwise_degrees: int) -> bytes:
-        """按设备 orientation 顺时针旋转 JPEG（与官方 App Matrix.setRotate 一致）"""
+    def _process_image_bytes(data: bytes, clockwise_degrees: int) -> bytes:
+        """按设备 orientation 顺时针旋转并居中裁剪为 1:1 正方形（适配 iOS 通知附图与 HomeKit）"""
         deg = clockwise_degrees % 360
-        if deg == 0:
-            return data
         try:
             with Image.open(io.BytesIO(data)) as img:
                 if deg == 90:
-                    rotated = img.transpose(Image.Transpose.ROTATE_270)
+                    processed = img.transpose(Image.Transpose.ROTATE_270)
                 elif deg == 180:
-                    rotated = img.transpose(Image.Transpose.ROTATE_180)
+                    processed = img.transpose(Image.Transpose.ROTATE_180)
                 elif deg == 270:
-                    rotated = img.transpose(Image.Transpose.ROTATE_90)
+                    processed = img.transpose(Image.Transpose.ROTATE_90)
+                elif deg != 0:
+                    processed = img.rotate(-deg, expand=True)
                 else:
-                    rotated = img.rotate(-deg, expand=True)
+                    processed = img
+
+                w, h = processed.size
+                target_ratio = 1.0
+                if w > 0 and h > 0:
+                    cur_ratio = w / h
+                    if cur_ratio < target_ratio:
+                        new_h = max(1, int(round(w / target_ratio)))
+                        top = (h - new_h) // 2
+                        processed = processed.crop((0, top, w, top + new_h))
+                    elif cur_ratio > target_ratio:
+                        new_w = max(1, int(round(h * target_ratio)))
+                        left = (w - new_w) // 2
+                        processed = processed.crop((left, 0, left + new_w, h))
+
                 out = io.BytesIO()
-                rotated.convert("RGB").save(out, format="JPEG", quality=90)
+                processed.convert("RGB").save(out, format="JPEG", quality=90)
                 return out.getvalue()
         except Exception as err:
-            _LOGGER.warning("旋转门铃抓拍图失败 (orientation=%d): %s", deg, err)
+            _LOGGER.warning("处理门铃抓拍图失败 (orientation=%d): %s", deg, err)
             return data
 
     def _write_snapshot_file(self, data: bytes) -> None:
