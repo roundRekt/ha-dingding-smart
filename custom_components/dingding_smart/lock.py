@@ -12,16 +12,31 @@ from . import (
     DOMAIN,
     DingDingCoordinator,
     EVENT_DOOR_CALL,
+    EVENT_DOOR_LOCK,
     EVENT_DOOR_UNLOCK,
 )
 from .entity import DingDingEntity
 
 _LOGGER = logging.getLogger(__name__)
 
-# 伪开锁武装有效期 & 真实开锁后自动恢复已锁定的延迟时间（秒）
-AUTO_LOCK_DELAY = 60
+# 按下开锁后保持"正在开锁"等待门铃唤醒的最长时间（秒）
+UNLOCKING_TIMEOUT = 60
 # 门铃按响后的唤醒在线窗口（秒）：此窗口内点开锁直接尝试通道A立刻开门
 DOORBELL_WAKE_WINDOW = 60
+# 真实开锁成功后保持"已开启"状态，自动恢复"已关闭"的延迟时间（秒）
+AUTO_LOCK_DELAY = 15
+
+UNLOCK_METHOD_NAMES = {
+    "fingerprint": "指纹开锁",
+    "face": "人脸解锁",
+    "password": "密码开锁",
+    "temp_password": "临时密码开锁",
+    "remote": "远程开锁",
+    "card": "刷卡开锁",
+    "key": "钥匙开锁",
+    "inside_lock": "门内开锁",
+    "lock": "门锁开锁",
+}
 
 
 async def async_setup_entry(
@@ -55,6 +70,7 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._attr_unique_id = f"{DOMAIN}_{uid}_lock"
         self._attr_name = f"{name} 门锁"
         self._is_locked = True
+        self._is_unlocking = False
         self._armed_for_doorbell = False
         self._armed_until: Optional[datetime] = None
         self._unlocking_via_doorbell = False
@@ -70,34 +86,23 @@ class DingDingLock(DingDingEntity, LockEntity):
         """返回门锁是否已锁定"""
         return self._is_locked
 
+    @property
+    def is_unlocking(self) -> bool:
+        """返回门锁是否正在开锁（HomeKit 显示为“正在解锁…”）"""
+        return self._is_unlocking
+
+    def _cancel_active_timer(self) -> None:
+        if self._cancel_timer:
+            self._cancel_timer.cancel()
+            self._cancel_timer = None
+
     @callback
-    def _handle_door_unlock_event(self, event: Event) -> None:
-        """处理开门事件"""
-        event_uid = event.data.get("uid")
-        if event_uid != self._uid:
-            return
-
-        method = event.data.get("method", "unknown")
-        message = event.data.get("message", "")
-        alert = event.data.get("alert", "")
-
-        method_map = {
-            "fingerprint": "指纹开锁",
-            "password": "密码开锁",
-            "inside_lock": "门内开锁",
-            "lock": "门锁开锁",
-        }
-        method_display = method_map.get(method, method)
-
-        _LOGGER.info(
-            "门锁 %s 收到开锁事件: method=%s (%s), message=%s, alert=%s",
-            self._name,
-            method,
-            method_display,
-            message,
-            alert,
-        )
-
+    def _mark_unlocked(
+        self, method_display: str, message: str = "", alert: str = ""
+    ) -> None:
+        """标记门锁已真实开锁，并在 15 秒后自动恢复为已关闭"""
+        self._cancel_active_timer()
+        self._is_unlocking = False
         self._is_locked = False
         self._armed_for_doorbell = False
         self._armed_until = None
@@ -107,18 +112,47 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._last_unlock_alert = alert
         self.async_write_ha_state()
 
-        # 取消之前的自动锁定定时器
-        if self._cancel_timer:
-            self._cancel_timer.cancel()
-
-        # 60秒后自动恢复为已锁定状态
         self._cancel_timer = self.hass.loop.call_later(AUTO_LOCK_DELAY, self._auto_lock)
 
     @callback
+    def _handle_door_unlock_event(self, event: Event) -> None:
+        """处理云端真实开门事件"""
+        if event.data.get("uid") != self._uid:
+            return
+
+        method = event.data.get("method", "unknown")
+        message = event.data.get("message", "")
+        alert = event.data.get("alert", "")
+        method_display = UNLOCK_METHOD_NAMES.get(method, method)
+
+        _LOGGER.info(
+            "门锁 %s 收到开锁事件: method=%s (%s), message=%s, alert=%s",
+            self._name,
+            method,
+            method_display,
+            message,
+            alert,
+        )
+        self._mark_unlocked(method_display, message, alert)
+
+    @callback
+    def _handle_door_lock_event(self, event: Event) -> None:
+        """处理云端关锁事件（若设备固件支持上报）"""
+        if event.data.get("uid") != self._uid:
+            return
+
+        _LOGGER.info("门锁 %s 收到关锁事件，立即恢复为已锁定", self._name)
+        self._cancel_active_timer()
+        self._is_unlocking = False
+        self._is_locked = True
+        self._armed_for_doorbell = False
+        self._armed_until = None
+        self.async_write_ha_state()
+
+    @callback
     def _handle_door_call_event(self, event: Event) -> None:
-        """处理门铃呼叫事件：记录唤醒时间；若处于伪开锁有效期内，则通过通道A自动开锁"""
-        event_uid = event.data.get("uid")
-        if event_uid != self._uid:
+        """处理门铃呼叫事件：记录唤醒时间；若正在等待门铃开锁，则通过通道A自动开锁"""
+        if event.data.get("uid") != self._uid:
             return
 
         self._last_door_call_time = datetime.now()
@@ -131,11 +165,14 @@ class DingDingLock(DingDingEntity, LockEntity):
             return
 
         _LOGGER.info(
-            "门锁 %s 在伪开锁有效期内收到门铃呼叫，立即通过通道A自动开锁",
+            "门锁 %s 在正在开锁等待期内收到门铃呼叫，立即通过通道A自动开锁",
             self._name,
         )
+        self._cancel_active_timer()
         self._armed_for_doorbell = False
         self._armed_until = None
+        self._is_unlocking = True
+        self._is_locked = True
         self._unlocking_via_doorbell = True
         self.async_write_ha_state()
 
@@ -145,41 +182,39 @@ class DingDingLock(DingDingEntity, LockEntity):
         """通过通道A (IVIEWSAVAPIs TLS:11201) 执行远程开锁"""
         try:
             ok, msg = await self.coordinator.api.unlock_device_via_iot(self._uid)
+            if not self._is_unlocking:
+                return
             if ok:
                 _LOGGER.info("门锁 %s 门铃触发通道A自动开锁成功: %s", self._name, msg)
-                self._is_locked = False
                 self._last_door_call_time = None
-                self._last_unlock_time = datetime.now()
-                self._last_unlock_method = "门铃自动开锁 (通道A)"
-                self._last_unlock_message = msg
-                self._last_unlock_alert = "门铃唤醒自动开锁"
-                if self._cancel_timer:
-                    self._cancel_timer.cancel()
-                self._cancel_timer = self.hass.loop.call_later(
-                    AUTO_LOCK_DELAY, self._auto_lock
-                )
+                self._mark_unlocked("门铃自动开锁 (通道A)", msg, "门铃唤醒自动开锁")
+                self.coordinator.schedule_refresh()
             else:
                 _LOGGER.error("门锁 %s 门铃触发通道A自动开锁失败: %s", self._name, msg)
-                if self._cancel_timer:
-                    self._cancel_timer.cancel()
-                    self._cancel_timer = None
+                self._cancel_active_timer()
+                self._is_unlocking = False
                 self._is_locked = True
+                self.async_write_ha_state()
         finally:
             self._unlocking_via_doorbell = False
-            self.async_write_ha_state()
 
     @callback
     def _auto_lock(self) -> None:
-        """自动恢复为已锁定状态"""
-        was_armed = self._armed_for_doorbell
+        """超时或自动恢复为已锁定状态"""
+        was_waiting = self._is_unlocking or self._armed_for_doorbell
+        self._is_unlocking = False
         self._is_locked = True
         self._armed_for_doorbell = False
         self._armed_until = None
         self._cancel_timer = None
-        if was_armed:
-            _LOGGER.info("门锁 %s 伪开锁状态已超时（%d秒内未收到门铃），自动恢复为已锁定", self._name, AUTO_LOCK_DELAY)
+        if was_waiting:
+            _LOGGER.info(
+                "门锁 %s 正在开锁等待超时（%d秒内未收到门铃），恢复为已锁定",
+                self._name,
+                UNLOCKING_TIMEOUT,
+            )
         else:
-            _LOGGER.info("门锁 %s 状态已自动恢复为已锁定", self._name)
+            _LOGGER.info("门锁 %s 开锁 %d 秒后自动恢复为已锁定", self._name, AUTO_LOCK_DELAY)
         self.async_write_ha_state()
 
     @callback
@@ -188,35 +223,36 @@ class DingDingLock(DingDingEntity, LockEntity):
         self.async_write_ha_state()
 
     async def async_lock(self, **kwargs: Any) -> None:
-        """上锁门锁（同时取消伪开锁等待状态）"""
-        if self._cancel_timer:
-            self._cancel_timer.cancel()
-            self._cancel_timer = None
+        """上锁（同时取消正在开锁的等待状态）"""
+        self._cancel_active_timer()
+        self._is_unlocking = False
         self._is_locked = True
         self._armed_for_doorbell = False
         self._armed_until = None
         _LOGGER.info("门锁 %s 手动设置为已锁定状态", self._name)
         self.async_write_ha_state()
 
-    async def _enter_armed_pseudo_unlock(self) -> None:
-        """进入 60 秒伪开锁状态"""
-        if self._cancel_timer:
-            self._cancel_timer.cancel()
-
-        self._is_locked = False
+    @callback
+    def _enter_waiting_for_doorbell(self) -> None:
+        """进入 60 秒正在开锁状态，等待门铃唤醒后自动通过通道A开锁"""
+        self._cancel_active_timer()
+        self._is_unlocking = True
+        self._is_locked = True
         self._armed_for_doorbell = True
-        self._armed_until = datetime.now() + timedelta(seconds=AUTO_LOCK_DELAY)
-        self._cancel_timer = self.hass.loop.call_later(AUTO_LOCK_DELAY, self._auto_lock)
+        self._armed_until = datetime.now() + timedelta(seconds=UNLOCKING_TIMEOUT)
+        self._cancel_timer = self.hass.loop.call_later(
+            UNLOCKING_TIMEOUT, self._auto_lock
+        )
 
         _LOGGER.info(
-            "门锁 %s 进入伪开锁状态（%d秒内收到门铃事件将通过通道A自动开锁）",
+            "门锁 %s 进入正在开锁状态（%d秒内收到门铃将通过通道A自动开锁）",
             self._name,
-            AUTO_LOCK_DELAY,
+            UNLOCKING_TIMEOUT,
         )
         self.async_write_ha_state()
 
     async def async_unlock(self, **kwargs: Any) -> None:
-        """开锁：若 60 秒内刚按过门铃则直接尝试通道A立刻开门，否则（或离线失败时）进入 60 秒伪开锁状态"""
+        """开锁：若60秒内已收到门铃则直接尝试通道A开门（期间显示正在开锁），否则保持正在开锁等待门铃最多60秒"""
         now = datetime.now()
         recently_called = (
             self._last_door_call_time is not None
@@ -225,12 +261,16 @@ class DingDingLock(DingDingEntity, LockEntity):
 
         if recently_called and not self._unlocking_via_doorbell:
             _LOGGER.info(
-                "门锁 %s 距上次门铃呼叫在 %d 秒内，直接通过通道A尝试立即远程开锁",
+                "门锁 %s 距上次门铃呼叫在 %d 秒内，显示正在开锁并直接通过通道A尝试立即开门",
                 self._name,
                 DOORBELL_WAKE_WINDOW,
             )
+            self._cancel_active_timer()
+            self._armed_for_doorbell = False
+            self._armed_until = None
             self._unlocking_via_doorbell = True
-            self._is_locked = False
+            self._is_unlocking = True
+            self._is_locked = True
             self.async_write_ha_state()
             try:
                 ok, msg = await self.coordinator.api.unlock_device_via_iot(
@@ -239,32 +279,24 @@ class DingDingLock(DingDingEntity, LockEntity):
             finally:
                 self._unlocking_via_doorbell = False
 
+            if not self._is_unlocking:
+                return
+
             if ok:
                 _LOGGER.info("门锁 %s 门铃唤醒窗口内通道A直接开锁成功: %s", self._name, msg)
                 self._last_door_call_time = None
-                self._armed_for_doorbell = False
-                self._armed_until = None
-                self._is_locked = False
-                self._last_unlock_time = datetime.now()
-                self._last_unlock_method = "门铃唤醒远程开锁 (通道A)"
-                self._last_unlock_message = msg
-                self._last_unlock_alert = "快捷控制远程开锁"
-                if self._cancel_timer:
-                    self._cancel_timer.cancel()
-                self._cancel_timer = self.hass.loop.call_later(
-                    AUTO_LOCK_DELAY, self._auto_lock
-                )
-                self.async_write_ha_state()
+                self._mark_unlocked("门铃唤醒远程开锁 (通道A)", msg, "快捷控制远程开锁")
+                self.coordinator.schedule_refresh()
                 return
 
             _LOGGER.warning(
-                "门锁 %s 门铃唤醒窗口内通道A直接开锁失败 (%s)，自动降级为 %d 秒伪开锁状态等待再次按门铃",
+                "门锁 %s 门铃唤醒窗口内通道A直接开锁失败 (%s)，继续保持正在开锁状态等待再次按门铃（%d秒）",
                 self._name,
                 msg,
-                AUTO_LOCK_DELAY,
+                UNLOCKING_TIMEOUT,
             )
 
-        await self._enter_armed_pseudo_unlock()
+        self._enter_waiting_for_doorbell()
 
     async def async_open(self, **kwargs: Any) -> None:
         """打开门锁"""
@@ -277,14 +309,16 @@ class DingDingLock(DingDingEntity, LockEntity):
             self.hass.bus.async_listen(EVENT_DOOR_UNLOCK, self._handle_door_unlock_event)
         )
         self.async_on_remove(
+            self.hass.bus.async_listen(EVENT_DOOR_LOCK, self._handle_door_lock_event)
+        )
+        self.async_on_remove(
             self.hass.bus.async_listen(EVENT_DOOR_CALL, self._handle_door_call_event)
         )
 
     async def async_will_remove_from_hass(self) -> None:
         """当实体从Home Assistant移除时清理定时器"""
-        if self._cancel_timer:
-            self._cancel_timer.cancel()
-            self._cancel_timer = None
+        self._cancel_active_timer()
+        self._is_unlocking = False
         self._armed_for_doorbell = False
         self._armed_until = None
         await super().async_will_remove_from_hass()
@@ -295,15 +329,13 @@ class DingDingLock(DingDingEntity, LockEntity):
         device = self._get_device()
         attrs: Dict[str, Any] = {
             "uid": self._uid,
-            "device_id": device.get("id"),
             "battery": device.get("battery"),
             "wifi_signal": device.get("rssi"),
-            "current_version": device.get("current_version"),
             "online_type": device.get("online_type"),
-            "armed_for_doorbell": self._armed_for_doorbell,
+            "waiting_for_doorbell": self._armed_for_doorbell,
         }
         if self._armed_until:
-            attrs["armed_until"] = self._armed_until.isoformat()
+            attrs["waiting_until"] = self._armed_until.isoformat()
         if self._last_unlock_time:
             attrs["last_unlock_time"] = self._last_unlock_time.isoformat()
         if self._last_unlock_method:

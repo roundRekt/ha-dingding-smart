@@ -1,6 +1,5 @@
 """叮叮智能 - 传感器实体"""
 import logging
-from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass
 from homeassistant.config_entries import ConfigEntry
@@ -14,12 +13,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from . import (
     DOMAIN,
     DingDingCoordinator,
+    EVENT_ALARM,
     EVENT_DOOR_CALL,
     EVENT_DOOR_OFFLINE,
     EVENT_DOOR_ONLINE,
     EVENT_DOOR_UNLOCK,
 )
 from .entity import DingDingEntity
+from .lock import UNLOCK_METHOD_NAMES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -30,12 +31,11 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ):
     """设置传感器实体"""
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator: DingDingCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     devices = coordinator.devices
 
     entities = []
 
-    # 为每个设备创建传感器
     for device in devices:
         uid = device.get("uid", "")
         name = device.get("name", f"设备 {uid}")
@@ -44,13 +44,8 @@ async def async_setup_entry(
             [
                 LastUnlockSensor(coordinator, uid, name),
                 DeviceStatusSensor(coordinator, uid, name),
-                DeviceOnlineSensor(coordinator, uid, name),
                 DeviceBatterySensor(coordinator, uid, name),
                 DeviceWifiSignalSensor(coordinator, uid, name),
-                DeviceVersionSensor(coordinator, uid, name),
-                DeviceUidSensor(coordinator, uid, name),
-                DeviceOnlineTypeSensor(coordinator, uid, name),
-                DeviceUpdateTimeSensor(coordinator, uid, name),
             ]
         )
 
@@ -59,23 +54,27 @@ async def async_setup_entry(
 
     async_add_entities(entities)
 
-    # 监听开门事件
     def handle_unlock_event(event: Event):
-        """处理开门事件"""
-        event_data = event.data
-        coordinator.update_unlock_event(event_data)
+        """处理开门事件并延迟刷新设备电量/信号"""
+        coordinator.update_unlock_event(event.data)
+        coordinator.schedule_refresh()
 
     def handle_online_event(event: Event):
-        """处理设备上线/门铃唤醒事件"""
+        """处理设备上线/门铃唤醒事件并延迟刷新设备电量/信号"""
         uid = event.data.get("uid")
         if uid:
             coordinator.update_device_online_type(uid, 21)
+        coordinator.schedule_refresh()
 
     def handle_offline_event(event: Event):
         """处理设备离线/休眠事件"""
         uid = event.data.get("uid")
         if uid:
             coordinator.update_device_online_type(uid, 20)
+
+    def handle_alarm_event(event: Event):
+        """处理报警/低电量事件并延迟刷新设备电量"""
+        coordinator.schedule_refresh()
 
     entry.async_on_unload(
         hass.bus.async_listen(EVENT_DOOR_UNLOCK, handle_unlock_event)
@@ -88,6 +87,9 @@ async def async_setup_entry(
     )
     entry.async_on_unload(
         hass.bus.async_listen(EVENT_DOOR_OFFLINE, handle_offline_event)
+    )
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_ALARM, handle_alarm_event)
     )
 
 
@@ -103,18 +105,19 @@ class LastUnlockSensor(DingDingEntity, SensorEntity):
     @property
     def native_value(self):
         """获取传感器值"""
-        event = self.coordinator.last_unlock_event
-        if event and event.get("uid") == self._uid:
+        event = self.coordinator.last_unlock_events.get(self._uid)
+        if event:
             method = event.get("method", "unknown")
+            method_display = UNLOCK_METHOD_NAMES.get(method, method)
             message = event.get("message", "")
-            return f"{method}: {message}"
+            return f"{method_display}: {message}" if message else method_display
         return "无记录"
 
     @property
     def extra_state_attributes(self):
         """获取额外属性"""
-        event = self.coordinator.last_unlock_event
-        if event and event.get("uid") == self._uid:
+        event = self.coordinator.last_unlock_events.get(self._uid)
+        if event:
             return {
                 "method": event.get("method"),
                 "message": event.get("message"),
@@ -125,7 +128,7 @@ class LastUnlockSensor(DingDingEntity, SensorEntity):
 
 
 class DeviceStatusSensor(DingDingEntity, SensorEntity):
-    """设备状态传感器"""
+    """设备状态传感器（聚合在线状态、固件版本与最后上报时间）"""
 
     def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
         super().__init__(coordinator, uid, name)
@@ -146,41 +149,16 @@ class DeviceStatusSensor(DingDingEntity, SensorEntity):
         """获取额外属性"""
         device = self._get_device()
         if device:
+            current_ver = device.get("current_version")
+            latest_ver = device.get("latest_version")
             return {
                 "uid": device.get("uid"),
-                "name": device.get("name"),
                 "product": device.get("product"),
-                "wifi": device.get("wifi"),
-                "timezone": device.get("time_zone"),
-            }
-        return {}
-
-
-class DeviceOnlineSensor(DingDingEntity, SensorEntity):
-    """设备在线状态传感器"""
-
-    def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
-        super().__init__(coordinator, uid, name)
-        self._attr_unique_id = f"{DOMAIN}_{uid}_online"
-        self._attr_name = f"{name} 在线"
-        self._attr_icon = "mdi:lan-connect"
-
-    @property
-    def native_value(self):
-        """获取传感器值"""
-        device = self._get_device()
-        if device:
-            return device.get("online_type") == 21
-        return False
-
-    @property
-    def extra_state_attributes(self):
-        """获取额外属性"""
-        device = self._get_device()
-        if device:
-            return {
-                "uid": device.get("uid"),
-                "name": device.get("name"),
+                "online_type": device.get("online_type"),
+                "last_update_time": device.get("dev_update_time"),
+                "current_version": current_ver,
+                "latest_version": latest_ver,
+                "update_available": bool(current_ver and latest_ver and current_ver != latest_ver),
             }
         return {}
 
@@ -201,7 +179,7 @@ class DeviceBatterySensor(DingDingEntity, SensorEntity):
         """获取传感器值"""
         device = self._get_device()
         if device:
-            return device.get("battery", 0)
+            return device.get("battery")
         return None
 
     @property
@@ -209,10 +187,11 @@ class DeviceBatterySensor(DingDingEntity, SensorEntity):
         """获取额外属性"""
         device = self._get_device()
         if device:
-            return {
-                "battery2": device.get("battery2"),
-                "battery_display_enabled": device.get("bat_display_en", 0),
-            }
+            attrs = {"last_update_time": device.get("dev_update_time")}
+            battery2 = device.get("battery2")
+            if battery2 is not None and battery2 >= 0:
+                attrs["battery2"] = battery2
+            return attrs
         return {}
 
 
@@ -232,7 +211,7 @@ class DeviceWifiSignalSensor(DingDingEntity, SensorEntity):
         """获取传感器值"""
         device = self._get_device()
         if device:
-            return device.get("rssi", 0)
+            return device.get("rssi")
         return None
 
     @property
@@ -253,131 +232,5 @@ class DeviceWifiSignalSensor(DingDingEntity, SensorEntity):
             return {
                 "rssi": rssi,
                 "signal_quality": signal_quality,
-                "wifi_level": device.get("wifi"),
-            }
-        return {}
-
-
-class DeviceVersionSensor(DingDingEntity, SensorEntity):
-    """设备版本传感器"""
-
-    def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
-        super().__init__(coordinator, uid, name)
-        self._attr_unique_id = f"{DOMAIN}_{uid}_version"
-        self._attr_name = f"{name} 版本"
-        self._attr_icon = "mdi:information"
-
-    @property
-    def native_value(self):
-        """获取传感器值"""
-        device = self._get_device()
-        if device:
-            return device.get("current_version", "未知")
-        return "未知"
-
-    @property
-    def extra_state_attributes(self):
-        """获取额外属性"""
-        device = self._get_device()
-        if device:
-            return {
-                "current_version": device.get("current_version"),
-                "latest_version": device.get("latest_version"),
-                "update_available": device.get("current_version") != device.get("latest_version"),
-            }
-        return {}
-
-
-class DeviceUidSensor(DingDingEntity, SensorEntity):
-    """设备UID传感器"""
-
-    def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
-        super().__init__(coordinator, uid, name)
-        self._attr_unique_id = f"{DOMAIN}_{uid}_uid"
-        self._attr_name = f"{name} UID"
-        self._attr_icon = "mdi:identifier"
-
-    @property
-    def native_value(self):
-        """获取传感器值"""
-        return self._uid
-
-    @property
-    def extra_state_attributes(self):
-        """获取额外属性"""
-        device = self._get_device()
-        if device:
-            return {
-                "uid": device.get("uid"),
-                "device_id": device.get("id"),
-                "name": device.get("name"),
-            }
-        return {}
-
-
-class DeviceOnlineTypeSensor(DingDingEntity, SensorEntity):
-    """设备在线类型传感器"""
-
-    def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
-        super().__init__(coordinator, uid, name)
-        self._attr_unique_id = f"{DOMAIN}_{uid}_online_type"
-        self._attr_name = f"{name} 在线类型"
-        self._attr_icon = "mdi:network"
-
-    @property
-    def native_value(self):
-        """获取传感器值"""
-        device = self._get_device()
-        if device:
-            online_type = device.get("online_type", 0)
-            type_map = {
-                0: "未知",
-                1: "WiFi",
-                2: "有线",
-                3: "4G",
-                20: "离线/休眠",
-                21: "在线",
-            }
-            return type_map.get(online_type, f"类型{online_type}")
-        return "未知"
-
-    @property
-    def extra_state_attributes(self):
-        """获取额外属性"""
-        device = self._get_device()
-        if device:
-            return {
-                "online_type": device.get("online_type"),
-                "device_type": device.get("device"),
-            }
-        return {}
-
-
-class DeviceUpdateTimeSensor(DingDingEntity, SensorEntity):
-    """设备更新时间传感器"""
-
-    def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
-        super().__init__(coordinator, uid, name)
-        self._attr_unique_id = f"{DOMAIN}_{uid}_update_time"
-        self._attr_name = f"{name} 最后更新"
-        self._attr_icon = "mdi:clock"
-
-    @property
-    def native_value(self):
-        """获取传感器值"""
-        device = self._get_device()
-        if device:
-            return device.get("dev_update_time", "")
-        return "未知"
-
-    @property
-    def extra_state_attributes(self):
-        """获取额外属性"""
-        device = self._get_device()
-        if device:
-            return {
-                "update_time": device.get("dev_update_time"),
-                "time": device.get("time"),
-                "timezone": device.get("time_zone"),
             }
         return {}
