@@ -21,6 +21,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # 伪开锁武装有效期 & 真实开锁后自动恢复已锁定的延迟时间（秒）
 AUTO_LOCK_DELAY = 60
+# 门铃按响后的唤醒在线窗口（秒）：此窗口内点开锁直接尝试通道A立刻开门
+DOORBELL_WAKE_WINDOW = 60
 
 
 async def async_setup_entry(
@@ -57,6 +59,7 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._armed_for_doorbell = False
         self._armed_until: Optional[datetime] = None
         self._unlocking_via_doorbell = False
+        self._last_door_call_time: Optional[datetime] = None
         self._muted_share_groups: List[Dict[str, Any]] = []
         self._share_mute_lock = asyncio.Lock()
         self._last_unlock_time: Optional[datetime] = None
@@ -146,10 +149,12 @@ class DingDingLock(DingDingEntity, LockEntity):
 
     @callback
     def _handle_door_call_event(self, event: Event) -> None:
-        """处理门铃呼叫事件：若处于伪开锁有效期内，则通过通道A自动开锁"""
+        """处理门铃呼叫事件：记录唤醒时间；若处于伪开锁有效期内，则通过通道A自动开锁"""
         event_uid = event.data.get("uid")
         if event_uid != self._uid:
             return
+
+        self._last_door_call_time = datetime.now()
 
         if not self._armed_for_doorbell:
             return
@@ -176,6 +181,7 @@ class DingDingLock(DingDingEntity, LockEntity):
             if ok:
                 _LOGGER.info("门锁 %s 门铃触发通道A自动开锁成功: %s", self._name, msg)
                 self._is_locked = False
+                self._last_door_call_time = None
                 self._last_unlock_time = datetime.now()
                 self._last_unlock_method = "门铃自动开锁 (通道A)"
                 self._last_unlock_message = msg
@@ -229,8 +235,8 @@ class DingDingLock(DingDingEntity, LockEntity):
         self.async_write_ha_state()
         await self._restore_share_alarm_push()
 
-    async def async_unlock(self, **kwargs: Any) -> None:
-        """伪开锁：显示为已开锁状态，禁用共享家人报警通知，60秒内收到门铃事件则通过通道A自动开锁"""
+    async def _enter_armed_pseudo_unlock(self) -> None:
+        """进入 60 秒伪开锁状态并临时禁用共享家人报警通知"""
         if self._cancel_timer:
             self._cancel_timer.cancel()
 
@@ -246,6 +252,58 @@ class DingDingLock(DingDingEntity, LockEntity):
         )
         self.async_write_ha_state()
         await self._mute_share_alarm_push()
+
+    async def async_unlock(self, **kwargs: Any) -> None:
+        """开锁：若 60 秒内刚按过门铃则直接尝试通道A立刻开门，否则（或离线失败时）进入 60 秒伪开锁状态"""
+        now = datetime.now()
+        recently_called = (
+            self._last_door_call_time is not None
+            and (now - self._last_door_call_time).total_seconds() <= DOORBELL_WAKE_WINDOW
+        )
+
+        if recently_called and not self._unlocking_via_doorbell:
+            _LOGGER.info(
+                "门锁 %s 距上次门铃呼叫在 %d 秒内，直接通过通道A尝试立即远程开锁",
+                self._name,
+                DOORBELL_WAKE_WINDOW,
+            )
+            self._unlocking_via_doorbell = True
+            self._is_locked = False
+            self.async_write_ha_state()
+            try:
+                ok, msg = await self.coordinator.api.unlock_device_via_iot(
+                    self._uid, max_retries=2, retry_delay=0.8
+                )
+            finally:
+                self._unlocking_via_doorbell = False
+
+            if ok:
+                _LOGGER.info("门锁 %s 门铃唤醒窗口内通道A直接开锁成功: %s", self._name, msg)
+                self._last_door_call_time = None
+                self._armed_for_doorbell = False
+                self._armed_until = None
+                self._is_locked = False
+                self._last_unlock_time = datetime.now()
+                self._last_unlock_method = "门铃唤醒远程开锁 (通道A)"
+                self._last_unlock_message = msg
+                self._last_unlock_alert = "快捷控制远程开锁"
+                if self._cancel_timer:
+                    self._cancel_timer.cancel()
+                self._cancel_timer = self.hass.loop.call_later(
+                    AUTO_LOCK_DELAY, self._auto_lock
+                )
+                self.async_write_ha_state()
+                await self._restore_share_alarm_push()
+                return
+
+            _LOGGER.warning(
+                "门锁 %s 门铃唤醒窗口内通道A直接开锁失败 (%s)，自动降级为 %d 秒伪开锁状态等待再次按门铃",
+                self._name,
+                msg,
+                AUTO_LOCK_DELAY,
+            )
+
+        await self._enter_armed_pseudo_unlock()
 
     async def async_open(self, **kwargs: Any) -> None:
         """打开门锁"""
