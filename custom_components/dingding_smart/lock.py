@@ -1,8 +1,7 @@
 """叮叮智能 - 门锁实体"""
-import asyncio
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from homeassistant.components.lock import LockEntity
 from homeassistant.config_entries import ConfigEntry
@@ -60,8 +59,6 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._armed_until: Optional[datetime] = None
         self._unlocking_via_doorbell = False
         self._last_door_call_time: Optional[datetime] = None
-        self._muted_share_groups: List[Dict[str, Any]] = []
-        self._share_mute_lock = asyncio.Lock()
         self._last_unlock_time: Optional[datetime] = None
         self._last_unlock_method: Optional[str] = None
         self._last_unlock_message: Optional[str] = None
@@ -110,42 +107,12 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._last_unlock_alert = alert
         self.async_write_ha_state()
 
-        # 若此前处于伪开锁静音家人通知状态，真实开门后立即恢复
-        if self._muted_share_groups:
-            self.hass.async_create_task(self._restore_share_alarm_push())
-
         # 取消之前的自动锁定定时器
         if self._cancel_timer:
             self._cancel_timer.cancel()
 
         # 60秒后自动恢复为已锁定状态
         self._cancel_timer = self.hass.loop.call_later(AUTO_LOCK_DELAY, self._auto_lock)
-
-    async def _mute_share_alarm_push(self) -> None:
-        """禁用该设备所有共享家人的报警/门铃通知权限"""
-        async with self._share_mute_lock:
-            if self._muted_share_groups or not self._armed_for_doorbell:
-                return
-            snapshots = await self.coordinator.api.disable_device_share_alarm_push(self._uid)
-            if snapshots:
-                if self._armed_for_doorbell:
-                    self._muted_share_groups = snapshots
-                    self.async_write_ha_state()
-                else:
-                    # 禁用完成时若伪开锁已被取消，立即恢复
-                    await self.coordinator.api.restore_device_share_alarm_push(snapshots)
-
-    async def _restore_share_alarm_push(self) -> None:
-        """恢复被临时禁用的共享家人报警/门铃通知权限"""
-        async with self._share_mute_lock:
-            if not self._muted_share_groups:
-                return
-            snapshots = self._muted_share_groups
-            self._muted_share_groups = []
-            self.async_write_ha_state()
-            ok = await self.coordinator.api.restore_device_share_alarm_push(snapshots)
-            if not ok:
-                _LOGGER.warning("门锁 %s 部分共享分组恢复报警通知失败，请检查日志", self._name)
 
     @callback
     def _handle_door_call_event(self, event: Event) -> None:
@@ -200,7 +167,6 @@ class DingDingLock(DingDingEntity, LockEntity):
         finally:
             self._unlocking_via_doorbell = False
             self.async_write_ha_state()
-            await self._restore_share_alarm_push()
 
     @callback
     def _auto_lock(self) -> None:
@@ -215,8 +181,6 @@ class DingDingLock(DingDingEntity, LockEntity):
         else:
             _LOGGER.info("门锁 %s 状态已自动恢复为已锁定", self._name)
         self.async_write_ha_state()
-        if self._muted_share_groups:
-            self.hass.async_create_task(self._restore_share_alarm_push())
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -224,7 +188,7 @@ class DingDingLock(DingDingEntity, LockEntity):
         self.async_write_ha_state()
 
     async def async_lock(self, **kwargs: Any) -> None:
-        """上锁门锁（同时取消伪开锁等待状态并恢复家人报警通知）"""
+        """上锁门锁（同时取消伪开锁等待状态）"""
         if self._cancel_timer:
             self._cancel_timer.cancel()
             self._cancel_timer = None
@@ -233,10 +197,9 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._armed_until = None
         _LOGGER.info("门锁 %s 手动设置为已锁定状态", self._name)
         self.async_write_ha_state()
-        await self._restore_share_alarm_push()
 
     async def _enter_armed_pseudo_unlock(self) -> None:
-        """进入 60 秒伪开锁状态并临时禁用共享家人报警通知"""
+        """进入 60 秒伪开锁状态"""
         if self._cancel_timer:
             self._cancel_timer.cancel()
 
@@ -246,12 +209,11 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._cancel_timer = self.hass.loop.call_later(AUTO_LOCK_DELAY, self._auto_lock)
 
         _LOGGER.info(
-            "门锁 %s 进入伪开锁状态（%d秒内收到门铃事件将通过通道A自动开锁，并临时禁用共享家人报警通知）",
+            "门锁 %s 进入伪开锁状态（%d秒内收到门铃事件将通过通道A自动开锁）",
             self._name,
             AUTO_LOCK_DELAY,
         )
         self.async_write_ha_state()
-        await self._mute_share_alarm_push()
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """开锁：若 60 秒内刚按过门铃则直接尝试通道A立刻开门，否则（或离线失败时）进入 60 秒伪开锁状态"""
@@ -293,7 +255,6 @@ class DingDingLock(DingDingEntity, LockEntity):
                     AUTO_LOCK_DELAY, self._auto_lock
                 )
                 self.async_write_ha_state()
-                await self._restore_share_alarm_push()
                 return
 
             _LOGGER.warning(
@@ -320,13 +281,12 @@ class DingDingLock(DingDingEntity, LockEntity):
         )
 
     async def async_will_remove_from_hass(self) -> None:
-        """当实体从Home Assistant移除时清理定时器并恢复家人报警通知"""
+        """当实体从Home Assistant移除时清理定时器"""
         if self._cancel_timer:
             self._cancel_timer.cancel()
             self._cancel_timer = None
         self._armed_for_doorbell = False
         self._armed_until = None
-        await self._restore_share_alarm_push()
         await super().async_will_remove_from_hass()
 
     @property
@@ -341,7 +301,6 @@ class DingDingLock(DingDingEntity, LockEntity):
             "current_version": device.get("current_version"),
             "online_type": device.get("online_type"),
             "armed_for_doorbell": self._armed_for_doorbell,
-            "share_alarm_push_muted": bool(self._muted_share_groups),
         }
         if self._armed_until:
             attrs["armed_until"] = self._armed_until.isoformat()
